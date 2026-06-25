@@ -33,6 +33,7 @@ struct TemplateMatchRequest {
     double maxOverlap = 0.45;
     int coarseStride = 2;
     bool subpixel = true;
+    cv::Rect searchRoi;
 };
 
 struct TemplateMatchResult {
@@ -41,6 +42,7 @@ struct TemplateMatchResult {
     double score = 0.0;
     int matchedPoints = 0;
     double elapsedMs = 0.0;
+    std::string diagnostics;
     std::array<cv::Point2d, 4> corners {};
 };
 
@@ -58,6 +60,9 @@ public:
     virtual std::vector<TemplateMatchResult> match(const cv::Mat &image,
                                                    const TemplateMatchRequest &request,
                                                    std::string *errorMessage) const = 0;
+    virtual std::vector<cv::Point2d> templateFeaturePoints() const = 0;
+    virtual std::vector<std::vector<cv::Point2d>> templateFeaturePyramidPoints() const = 0;
+    virtual std::vector<cv::Point2d> transformedFeaturePoints(const TemplateMatchResult &match) const = 0;
 };
 
 class ShapeBasedTemplateMatchingAlgorithm : public TemplateMatchingAlgorithm
@@ -72,6 +77,9 @@ public:
     std::vector<TemplateMatchResult> match(const cv::Mat &image,
                                            const TemplateMatchRequest &request,
                                            std::string *errorMessage) const override;
+    std::vector<cv::Point2d> templateFeaturePoints() const override;
+    std::vector<std::vector<cv::Point2d>> templateFeaturePyramidPoints() const override;
+    std::vector<cv::Point2d> transformedFeaturePoints(const TemplateMatchResult &match) const override;
 
 private:
     ShapeMatcherEngine m_engine;

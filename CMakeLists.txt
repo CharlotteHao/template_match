@@ -18,6 +18,8 @@ qt_add_executable(apptemplate_matching
     algorithm/templatematchingalgorithm.h
     model/matchingmodel.cpp
     model/matchingmodel.h
+    view/imageviewer.cpp
+    view/imageviewer.h
     matchingimageutils.cpp
     matchingimageutils.h
     matchingimageprovider.cpp

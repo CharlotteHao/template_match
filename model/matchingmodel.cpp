@@ -2,6 +2,9 @@
 
 MatchingModel::MatchingModel(QObject *parent)
     : QObject(parent)
+    , m_status(QStringLiteral("Load image 1, draw ROI, then create model"))
+    , m_modelInfo(QStringLiteral("No template model"))
+    , m_resultInfo(QStringLiteral("No match"))
 {
 }
 
@@ -75,6 +78,21 @@ double MatchingModel::resultAngle() const
     return m_resultAngle;
 }
 
+int MatchingModel::templateFeaturePointCount() const
+{
+    return static_cast<int>(m_templateFeaturePoints.size());
+}
+
+int MatchingModel::templatePyramidFeaturePointCount() const
+{
+    return static_cast<int>(m_templatePyramidFeaturePoints.size());
+}
+
+int MatchingModel::searchFeaturePointCount() const
+{
+    return static_cast<int>(m_searchFeaturePoints.size());
+}
+
 bool MatchingModel::hasModel() const
 {
     return m_hasModel;
@@ -95,10 +113,26 @@ const cv::Mat &MatchingModel::searchImage() const
     return m_searchImage;
 }
 
+const std::vector<QPointF> &MatchingModel::templateFeaturePoints() const
+{
+    return m_templateFeaturePoints;
+}
+
+const std::vector<QPointF> &MatchingModel::templatePyramidFeaturePoints() const
+{
+    return m_templatePyramidFeaturePoints;
+}
+
+const std::vector<QPointF> &MatchingModel::searchFeaturePoints() const
+{
+    return m_searchFeaturePoints;
+}
+
 void MatchingModel::setTemplateImage(const cv::Mat &image, const QString &source)
 {
     m_templateImage = image;
     m_templateImageSource = source;
+    clearFeaturePoints();
     emit templateImageChanged();
 }
 
@@ -106,6 +140,7 @@ void MatchingModel::setSearchImage(const cv::Mat &image, const QString &source)
 {
     m_searchImage = image;
     m_searchImageSource = source;
+    clearSearchFeaturePoints();
     emit searchImageChanged();
 }
 
@@ -127,7 +162,74 @@ void MatchingModel::setModelInfo(const QString &modelInfo, bool hasModel)
 
 void MatchingModel::clearModel()
 {
-    setModelInfo(QStringLiteral("尚未创建模板模型"), false);
+    const bool hadFeaturePoints = !m_templateFeaturePoints.empty()
+                                  || !m_templatePyramidFeaturePoints.empty()
+                                  || !m_searchFeaturePoints.empty();
+    m_templateFeaturePoints.clear();
+    m_templatePyramidFeaturePoints.clear();
+    m_searchFeaturePoints.clear();
+    if (hadFeaturePoints) {
+        emit featurePointsChanged();
+    }
+    setModelInfo(QStringLiteral("No template model"), false);
+}
+
+void MatchingModel::setTemplateFeaturePoints(const std::vector<cv::Point2d> &points)
+{
+    m_templateFeaturePoints.clear();
+    m_templateFeaturePoints.reserve(points.size());
+    for (const cv::Point2d &point : points) {
+        m_templateFeaturePoints.emplace_back(point.x, point.y);
+    }
+    emit featurePointsChanged();
+}
+
+void MatchingModel::setTemplatePyramidFeaturePoints(const std::vector<std::vector<cv::Point2d>> &levels)
+{
+    m_templatePyramidFeaturePoints.clear();
+    std::size_t total = 0;
+    for (std::size_t level = 1; level < levels.size(); ++level) {
+        total += levels[level].size();
+    }
+    m_templatePyramidFeaturePoints.reserve(total);
+    for (std::size_t level = 1; level < levels.size(); ++level) {
+        for (const cv::Point2d &point : levels[level]) {
+            m_templatePyramidFeaturePoints.emplace_back(point.x, point.y);
+        }
+    }
+    emit featurePointsChanged();
+}
+
+void MatchingModel::setSearchFeaturePoints(const std::vector<cv::Point2d> &points)
+{
+    m_searchFeaturePoints.clear();
+    m_searchFeaturePoints.reserve(points.size());
+    for (const cv::Point2d &point : points) {
+        m_searchFeaturePoints.emplace_back(point.x, point.y);
+    }
+    emit featurePointsChanged();
+}
+
+void MatchingModel::clearFeaturePoints()
+{
+    const bool hadFeaturePoints = !m_templateFeaturePoints.empty()
+                                  || !m_templatePyramidFeaturePoints.empty()
+                                  || !m_searchFeaturePoints.empty();
+    m_templateFeaturePoints.clear();
+    m_templatePyramidFeaturePoints.clear();
+    m_searchFeaturePoints.clear();
+    if (hadFeaturePoints) {
+        emit featurePointsChanged();
+    }
+}
+
+void MatchingModel::clearSearchFeaturePoints()
+{
+    const bool hadFeaturePoints = !m_searchFeaturePoints.empty();
+    m_searchFeaturePoints.clear();
+    if (hadFeaturePoints) {
+        emit featurePointsChanged();
+    }
 }
 
 void MatchingModel::setMatchResult(const QString &resultInfo,
@@ -149,12 +251,17 @@ void MatchingModel::setMatchResult(const QString &resultInfo,
 
 void MatchingModel::clearResult()
 {
-    m_resultInfo = QStringLiteral("尚未匹配");
+    m_resultInfo = QStringLiteral("No match");
     m_resultCorners.clear();
+    const bool hadSearchFeaturePoints = !m_searchFeaturePoints.empty();
+    m_searchFeaturePoints.clear();
     m_resultCenterX = 0.0;
     m_resultCenterY = 0.0;
     m_resultScore = 0.0;
     m_resultAngle = 0.0;
     m_hasResult = false;
     emit resultChanged();
+    if (hadSearchFeaturePoints) {
+        emit featurePointsChanged();
+    }
 }

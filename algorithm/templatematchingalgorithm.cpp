@@ -1,5 +1,7 @@
 #include "templatematchingalgorithm.h"
 
+#include <algorithm>
+
 void ShapeBasedTemplateMatchingAlgorithm::reset()
 {
     m_engine = ShapeMatcherEngine();
@@ -49,24 +51,55 @@ std::vector<TemplateMatchResult> ShapeBasedTemplateMatchingAlgorithm::match(cons
     params.maxMatches = request.maxMatches;
     params.maxOverlap = request.maxOverlap;
     params.coarseStride = request.coarseStride;
-    params.coarseCandidateLimit = 420;
+    params.coarseCandidateLimit = std::clamp(120 + params.maxMatches * 40, 160, 420);
     params.subpixel = request.subpixel;
     params.timeoutMs = 15000;
 
-    const std::vector<ShapeMatcherEngine::Match> engineMatches = m_engine.match(image, params, errorMessage);
+    cv::Rect clippedRoi;
+    cv::Point2d offset(0.0, 0.0);
+    cv::Mat searchImage = image;
+    if (!request.searchRoi.empty()) {
+        const cv::Rect imageRect(0, 0, image.cols, image.rows);
+        clippedRoi = request.searchRoi & imageRect;
+        if (clippedRoi.width >= 24 && clippedRoi.height >= 24) {
+            searchImage = image(clippedRoi);
+            offset = cv::Point2d(clippedRoi.x, clippedRoi.y);
+        }
+    }
+
+    const std::vector<ShapeMatcherEngine::Match> engineMatches = m_engine.match(searchImage, params, errorMessage);
     std::vector<TemplateMatchResult> results;
     results.reserve(engineMatches.size());
     for (const ShapeMatcherEngine::Match &match : engineMatches) {
         TemplateMatchResult result;
-        result.center = match.center;
+        result.center = match.center + offset;
         result.angleDeg = match.angleDeg;
         result.score = match.score;
         result.matchedPoints = match.matchedPoints;
         result.elapsedMs = match.elapsedMs;
+        result.diagnostics = match.diagnostics;
         result.corners = match.corners;
+        for (cv::Point2d &corner : result.corners) {
+            corner += offset;
+        }
         results.push_back(result);
     }
     return results;
+}
+
+std::vector<cv::Point2d> ShapeBasedTemplateMatchingAlgorithm::templateFeaturePoints() const
+{
+    return m_engine.modelFeaturePoints(0);
+}
+
+std::vector<std::vector<cv::Point2d>> ShapeBasedTemplateMatchingAlgorithm::templateFeaturePyramidPoints() const
+{
+    return m_engine.modelFeaturePyramidPoints();
+}
+
+std::vector<cv::Point2d> ShapeBasedTemplateMatchingAlgorithm::transformedFeaturePoints(const TemplateMatchResult &match) const
+{
+    return m_engine.transformedFeaturePoints(match.center, match.angleDeg, 0);
 }
 
 std::unique_ptr<TemplateMatchingAlgorithm> createDefaultTemplateMatchingAlgorithm()

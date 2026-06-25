@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Dialogs
 import QtQuick.Layouts
+import ShapeMatching 1.0
 
 ApplicationWindow {
     id: root
@@ -18,6 +19,14 @@ ApplicationWindow {
     property bool draggingRoi: false
     property real dragStartX: 0
     property real dragStartY: 0
+    property real searchRoiX: 0
+    property real searchRoiY: 0
+    property real searchRoiW: 0
+    property real searchRoiH: 0
+    property bool draggingSearchRoi: false
+    property real searchDragStartX: 0
+    property real searchDragStartY: 0
+    property bool inspectMode: false
 
     function paintedRect(item, imageWidth, imageHeight) {
         if (imageWidth <= 0 || imageHeight <= 0 || item.width <= 0 || item.height <= 0) {
@@ -78,7 +87,13 @@ ApplicationWindow {
         id: searchDialog
         title: "Load image 2"
         nameFilters: ["Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)", "All files (*)"]
-        onAccepted: matcher.loadSearchImage(selectedFile)
+        onAccepted: {
+            matcher.loadSearchImage(selectedFile)
+            searchRoiX = 0
+            searchRoiY = 0
+            searchRoiW = 0
+            searchRoiH = 0
+        }
     }
 
     header: ToolBar {
@@ -114,16 +129,38 @@ ApplicationWindow {
             Button {
                 text: "Find"
                 enabled: matchingModel.hasModel && matchingModel.searchImageWidth > 0
-                onClicked: matcher.findMatch(minScoreSpin.value / 100,
-                                             matchCountSpin.value,
-                                             maxOverlapSpin.value / 100,
-                                             coarseStrideSpin.value,
-                                             subpixelCheck.checked)
+                onClicked: {
+                    if (useSearchRoiCheck.checked && searchRoiW > 4 && searchRoiH > 4) {
+                        matcher.findMatchInSearchRoi(minScoreSpin.value / 100,
+                                                     matchCountSpin.value,
+                                                     maxOverlapSpin.value / 100,
+                                                     coarseStrideSpin.value,
+                                                     subpixelCheck.checked,
+                                                     searchRoiX,
+                                                     searchRoiY,
+                                                     searchRoiW,
+                                                     searchRoiH)
+                    } else {
+                        matcher.findMatch(minScoreSpin.value / 100,
+                                          matchCountSpin.value,
+                                          maxOverlapSpin.value / 100,
+                                          coarseStrideSpin.value,
+                                          subpixelCheck.checked)
+                    }
+                }
             }
 
             Button {
                 text: "Clear"
                 onClicked: matcher.clearResult()
+            }
+
+            ToolButton {
+                id: inspectButton
+                text: "Inspect"
+                checkable: true
+                checked: root.inspectMode
+                onToggled: root.inspectMode = checked
             }
 
             Label {
@@ -210,6 +247,20 @@ ApplicationWindow {
 
                     Label { text: "Subpixel" }
                     CheckBox { id: subpixelCheck; checked: true }
+
+                    Label { text: "Search ROI" }
+                    RowLayout {
+                        CheckBox { id: useSearchRoiCheck; checked: false }
+                        Button {
+                            text: "Clear"
+                            onClicked: {
+                                searchRoiX = 0
+                                searchRoiY = 0
+                                searchRoiW = 0
+                                searchRoiH = 0
+                            }
+                        }
+                    }
                 }
             }
 
@@ -251,32 +302,30 @@ ApplicationWindow {
                         color: "#111827"
                     }
 
-                    Image {
-                        id: templateImage
+                    ImageInspectView {
+                        id: templateViewer
                         anchors.fill: parent
-                        source: matchingModel.templateImageSource
-                        sourceSize.width: Math.max(1, width)
-                        sourceSize.height: Math.max(1, height)
-                        fillMode: Image.PreserveAspectFit
-                        cache: false
-                        asynchronous: false
-                        smooth: true
+                        model: matchingModel
+                        imageRole: "template"
+                        inspectMode: root.inspectMode
+                        showFeatures: true
+                        showPixelGrid: true
                     }
 
                     Label {
                         anchors.centerIn: parent
-                        visible: matchingModel.templateImageWidth <= 0 || templateImage.status === Image.Error
-                        text: matchingModel.templateImageWidth <= 0 ? "No image 1" : "Image 1 display error"
+                        visible: matchingModel.templateImageWidth <= 0
+                        text: "No image 1"
                         color: "#cbd5e1"
                         font.pixelSize: 20
                     }
 
                     Rectangle {
                         visible: matchingModel.templateImageWidth > 0 && roiW > 0 && roiH > 0
-                        x: imageToViewX(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, roiX)
-                        y: imageToViewY(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, roiY)
-                        width: imageToViewX(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, roiX + roiW) - x
-                        height: imageToViewY(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, roiY + roiH) - y
+                        x: templateViewer.imageToViewX(roiX)
+                        y: templateViewer.imageToViewY(roiY)
+                        width: templateViewer.imageToViewX(roiX + roiW) - x
+                        height: templateViewer.imageToViewY(roiY + roiH) - y
                         color: "#22ffb000"
                         border.color: "#ffb000"
                         border.width: 2
@@ -300,17 +349,34 @@ ApplicationWindow {
                             font.pixelSize: 11
                             elide: Text.ElideRight
                             text: "backend=" + matchingModel.templateImageWidth + "x" + matchingModel.templateImageHeight
-                                  + " imageStatus=" + templateImage.status
+                                  + " zoom=" + templateViewer.zoom.toFixed(2)
+                                  + " points=" + matchingModel.templateFeaturePointCount
+                                  + " pyr=" + matchingModel.templatePyramidFeaturePointCount
+                                  + (templateViewer.cursorInside ? " " + templateViewer.cursorPixelText : "")
                                   + " source=" + matchingModel.templateImageSource
                         }
                     }
 
                     MouseArea {
                         anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
                         enabled: matchingModel.templateImageWidth > 0
+                        property bool panning: false
+                        property real lastX: 0
+                        property real lastY: 0
                         onPressed: {
-                            var imgX = viewToImageX(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, mouse.x)
-                            var imgY = viewToImageY(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, mouse.y)
+                            lastX = mouse.x
+                            lastY = mouse.y
+                            templateViewer.updateCursor(mouse.x, mouse.y)
+                            panning = root.inspectMode || mouse.button === Qt.RightButton || mouse.button === Qt.MiddleButton
+                            if (panning) {
+                                draggingRoi = false
+                                return
+                            }
+                            var img = templateViewer.viewToImage(mouse.x, mouse.y)
+                            var imgX = img.x
+                            var imgY = img.y
                             dragStartX = imgX
                             dragStartY = imgY
                             roiX = imgX
@@ -320,17 +386,38 @@ ApplicationWindow {
                             draggingRoi = true
                         }
                         onPositionChanged: {
+                            templateViewer.updateCursor(mouse.x, mouse.y)
                             if (!draggingRoi) {
+                                if (panning) {
+                                    templateViewer.panBy(mouse.x - lastX, mouse.y - lastY)
+                                    lastX = mouse.x
+                                    lastY = mouse.y
+                                }
                                 return
                             }
-                            var imgX = viewToImageX(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, mouse.x)
-                            var imgY = viewToImageY(templateViewport, matchingModel.templateImageWidth, matchingModel.templateImageHeight, mouse.y)
+                            var img = templateViewer.viewToImage(mouse.x, mouse.y)
+                            var imgX = img.x
+                            var imgY = img.y
                             roiX = Math.min(dragStartX, imgX)
                             roiY = Math.min(dragStartY, imgY)
                             roiW = Math.abs(imgX - dragStartX)
                             roiH = Math.abs(imgY - dragStartY)
                         }
-                        onReleased: draggingRoi = false
+                        onReleased: {
+                            draggingRoi = false
+                            panning = false
+                        }
+                        onCanceled: {
+                            draggingRoi = false
+                            panning = false
+                        }
+                        onExited: templateViewer.clearCursor()
+                        onDoubleClicked: templateViewer.resetView()
+                        onWheel: function(wheel) {
+                            templateViewer.zoomAt(wheel.x, wheel.y, wheel.angleDelta.y > 0 ? 1.25 : 0.8)
+                            templateViewer.updateCursor(wheel.x, wheel.y)
+                            wheel.accepted = true
+                        }
                     }
                 }
             }
@@ -365,68 +452,36 @@ ApplicationWindow {
                         color: "#111827"
                     }
 
-                    Image {
-                        id: searchImage
+                    ImageInspectView {
+                        id: searchViewer
                         anchors.fill: parent
-                        source: matchingModel.searchImageSource
-                        sourceSize.width: Math.max(1, width)
-                        sourceSize.height: Math.max(1, height)
-                        fillMode: Image.PreserveAspectFit
-                        cache: false
-                        asynchronous: false
-                        smooth: true
+                        model: matchingModel
+                        imageRole: "search"
+                        inspectMode: root.inspectMode
+                        showFeatures: true
+                        showPixelGrid: true
                     }
 
                     Label {
                         anchors.centerIn: parent
-                        visible: matchingModel.searchImageWidth <= 0 || searchImage.status === Image.Error
-                        text: matchingModel.searchImageWidth <= 0 ? "No image 2" : "Image 2 display error"
+                        visible: matchingModel.searchImageWidth <= 0
+                        text: "No image 2"
                         color: "#cbd5e1"
                         font.pixelSize: 20
                     }
 
-                    Canvas {
-                        id: resultCanvas
-                        anchors.fill: parent
-                        visible: matchingModel.hasResult
-                        onPaint: {
-                            var ctx = getContext("2d")
-                            ctx.clearRect(0, 0, width, height)
-                            if (!matchingModel.hasResult || matchingModel.resultCorners.length < 4) {
-                                return
-                            }
-
-                            ctx.lineWidth = 2.5
-                            ctx.strokeStyle = "#00d084"
-                            ctx.fillStyle = "#2200d084"
-                            ctx.beginPath()
-                            for (var i = 0; i < matchingModel.resultCorners.length; ++i) {
-                                var p = matchingModel.resultCorners[i]
-                                var vx = imageToViewX(searchViewport, matchingModel.searchImageWidth, matchingModel.searchImageHeight, p.x)
-                                var vy = imageToViewY(searchViewport, matchingModel.searchImageWidth, matchingModel.searchImageHeight, p.y)
-                                if (i === 0) {
-                                    ctx.moveTo(vx, vy)
-                                } else {
-                                    ctx.lineTo(vx, vy)
-                                }
-                            }
-                            ctx.closePath()
-                            ctx.fill()
-                            ctx.stroke()
-
-                            var cx = imageToViewX(searchViewport, matchingModel.searchImageWidth, matchingModel.searchImageHeight, matchingModel.resultCenterX)
-                            var cy = imageToViewY(searchViewport, matchingModel.searchImageWidth, matchingModel.searchImageHeight, matchingModel.resultCenterY)
-                            ctx.fillStyle = "#ff3b30"
-                            ctx.beginPath()
-                            ctx.arc(cx, cy, 4, 0, Math.PI * 2)
-                            ctx.fill()
-                        }
-
-                        Connections {
-                            target: matchingModel
-                            function onResultChanged() { resultCanvas.requestPaint() }
-                            function onSearchImageChanged() { resultCanvas.requestPaint() }
-                        }
+                    Rectangle {
+                        visible: matchingModel.searchImageWidth > 0
+                                 && useSearchRoiCheck.checked
+                                 && searchRoiW > 0
+                                 && searchRoiH > 0
+                        x: searchViewer.imageToViewX(searchRoiX)
+                        y: searchViewer.imageToViewY(searchRoiY)
+                        width: searchViewer.imageToViewX(searchRoiX + searchRoiW) - x
+                        height: searchViewer.imageToViewY(searchRoiY + searchRoiH) - y
+                        color: "#2200a7ff"
+                        border.color: "#00a7ff"
+                        border.width: 2
                     }
 
                     Rectangle {
@@ -447,8 +502,75 @@ ApplicationWindow {
                             font.pixelSize: 11
                             elide: Text.ElideRight
                             text: "backend=" + matchingModel.searchImageWidth + "x" + matchingModel.searchImageHeight
-                                  + " imageStatus=" + searchImage.status
+                                  + " zoom=" + searchViewer.zoom.toFixed(2)
+                                  + " points=" + matchingModel.searchFeaturePointCount
+                                  + (useSearchRoiCheck.checked && searchRoiW > 0 && searchRoiH > 0
+                                     ? " roi=" + Math.round(searchRoiX) + "," + Math.round(searchRoiY) + "," + Math.round(searchRoiW) + "x" + Math.round(searchRoiH)
+                                     : "")
+                                  + (searchViewer.cursorInside ? " " + searchViewer.cursorPixelText : "")
                                   + " source=" + matchingModel.searchImageSource
+                        }
+                    }
+
+                    MouseArea {
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                        enabled: matchingModel.searchImageWidth > 0
+                        property bool panning: false
+                        property real lastX: 0
+                        property real lastY: 0
+                        onPressed: {
+                            lastX = mouse.x
+                            lastY = mouse.y
+                            searchViewer.updateCursor(mouse.x, mouse.y)
+                            panning = root.inspectMode
+                                      || mouse.button === Qt.RightButton
+                                      || mouse.button === Qt.MiddleButton
+                                      || !useSearchRoiCheck.checked
+                            if (panning) {
+                                draggingSearchRoi = false
+                                return
+                            }
+                            var img = searchViewer.viewToImage(mouse.x, mouse.y)
+                            searchDragStartX = img.x
+                            searchDragStartY = img.y
+                            searchRoiX = img.x
+                            searchRoiY = img.y
+                            searchRoiW = 0
+                            searchRoiH = 0
+                            draggingSearchRoi = true
+                        }
+                        onPositionChanged: {
+                            searchViewer.updateCursor(mouse.x, mouse.y)
+                            if (draggingSearchRoi) {
+                                var img = searchViewer.viewToImage(mouse.x, mouse.y)
+                                searchRoiX = Math.min(searchDragStartX, img.x)
+                                searchRoiY = Math.min(searchDragStartY, img.y)
+                                searchRoiW = Math.abs(img.x - searchDragStartX)
+                                searchRoiH = Math.abs(img.y - searchDragStartY)
+                                return
+                            }
+                            if (panning) {
+                                searchViewer.panBy(mouse.x - lastX, mouse.y - lastY)
+                                lastX = mouse.x
+                                lastY = mouse.y
+                            }
+                        }
+                        onReleased: {
+                            panning = false
+                            draggingSearchRoi = false
+                        }
+                        onCanceled: {
+                            panning = false
+                            draggingSearchRoi = false
+                        }
+                        onExited: searchViewer.clearCursor()
+                        onDoubleClicked: searchViewer.resetView()
+                        onWheel: function(wheel) {
+                            searchViewer.zoomAt(wheel.x, wheel.y, wheel.angleDelta.y > 0 ? 1.25 : 0.8)
+                            searchViewer.updateCursor(wheel.x, wheel.y)
+                            wheel.accepted = true
                         }
                     }
                 }

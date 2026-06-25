@@ -70,6 +70,19 @@ int main(int argc, char *argv[])
         return 4;
     }
 
+    std::cout << "stage=request-full" << std::endl;
+    QSize fullReported;
+    QImage full = provider.requestImage(QStringLiteral("template/full"), &fullReported, QSize());
+    std::cout << "providerFullReported=" << fullReported.width() << "x" << fullReported.height()
+              << " full=" << full.width() << "x" << full.height()
+              << " bytes=" << full.sizeInBytes()
+              << std::endl;
+
+    if (full.isNull() || full.width() != image.width() || full.height() != image.height()) {
+        std::cerr << "provider full image failed\n";
+        return 6;
+    }
+
     if (argc > 5) {
         const double x = std::atof(argv[2]);
         const double y = std::atof(argv[3]);

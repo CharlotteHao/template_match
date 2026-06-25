@@ -35,9 +35,25 @@ public:
                                double maxOverlap,
                                int coarseStride,
                                bool subpixel);
+    Q_INVOKABLE bool findMatchInSearchRoi(double minScore,
+                                          int maxMatches,
+                                          double maxOverlap,
+                                          int coarseStride,
+                                          bool subpixel,
+                                          double x,
+                                          double y,
+                                          double width,
+                                          double height);
     Q_INVOKABLE void clearResult();
 
 private:
+    bool findMatchImpl(double minScore,
+                       int maxMatches,
+                       double maxOverlap,
+                       int coarseStride,
+                       bool subpixel,
+                       const cv::Rect &searchRoi);
+
     MatchingModel *m_model = nullptr;
     MatchingImageProvider *m_imageProvider = nullptr;
     std::unique_ptr<TemplateMatchingAlgorithm> m_algorithm;

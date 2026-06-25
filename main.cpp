@@ -2,6 +2,7 @@
 #include <QTimer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <qqml.h>
 #include <QUrl>
 
 #ifdef _WIN32
@@ -11,6 +12,7 @@
 #include "matchingcontroller.h"
 #include "matchingimageprovider.h"
 #include "model/matchingmodel.h"
+#include "view/imageviewer.h"
 
 int main(int argc, char *argv[])
 {
@@ -40,8 +42,9 @@ int main(int argc, char *argv[])
     };
 
     const QStringList createRoi = argumentValues(QStringLiteral("--create-roi"), 4);
+    const QStringList searchRoi = argumentValues(QStringLiteral("--search-roi"), 4);
     const bool autoFind = arguments.contains(QStringLiteral("--auto-find"));
-    const bool autoTest = !createRoi.isEmpty() || autoFind;
+    const bool autoTest = !createRoi.isEmpty() || !searchRoi.isEmpty() || autoFind;
 #ifdef _WIN32
     if (autoTest || arguments.contains(QStringLiteral("--suppress-crash-dialogs"))) {
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
@@ -51,6 +54,8 @@ int main(int argc, char *argv[])
     auto *imageProvider = new MatchingImageProvider();
     MatchingModel matchingModel;
     MatchingController matcher(&matchingModel, imageProvider);
+    qmlRegisterType<ImageViewer>("ShapeMatching", 1, 0, "ImageViewer");
+    qmlRegisterType<ImageViewer>("ShapeMatching", 1, 0, "ImageInspectView");
     QQmlApplicationEngine engine;
     engine.addImageProvider(QStringLiteral("matching"), imageProvider);
     engine.rootContext()->setContextProperty("matcher", &matcher);
@@ -77,7 +82,7 @@ int main(int argc, char *argv[])
     }
 
     if (autoTest) {
-        QTimer::singleShot(0, &matcher, [&matcher, loadImage1, loadImage2, createRoi, autoFind]() {
+        QTimer::singleShot(0, &matcher, [&matcher, loadImage1, loadImage2, createRoi, searchRoi, autoFind]() {
             bool ok = true;
             if (!loadImage1.isEmpty()) {
                 ok = matcher.loadTemplateImage(QUrl::fromLocalFile(loadImage1)) && ok;
@@ -100,7 +105,22 @@ int main(int argc, char *argv[])
                 }
             }
             if (ok && autoFind) {
-                ok = matcher.findMatch(0.62, 1, 0.45, 2, true);
+                if (!searchRoi.isEmpty()) {
+                    bool xOk = false;
+                    bool yOk = false;
+                    bool wOk = false;
+                    bool hOk = false;
+                    const double x = searchRoi.at(0).toDouble(&xOk);
+                    const double y = searchRoi.at(1).toDouble(&yOk);
+                    const double w = searchRoi.at(2).toDouble(&wOk);
+                    const double h = searchRoi.at(3).toDouble(&hOk);
+                    ok = xOk && yOk && wOk && hOk;
+                    if (ok) {
+                        ok = matcher.findMatchInSearchRoi(0.62, 1, 0.45, 2, true, x, y, w, h);
+                    }
+                } else {
+                    ok = matcher.findMatch(0.62, 1, 0.45, 2, true);
+                }
             }
             QCoreApplication::exit(ok ? 0 : 10);
         });

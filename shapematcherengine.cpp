@@ -7,6 +7,7 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <sstream>
 #include <unordered_map>
 
 #include <opencv2/calib3d.hpp>
@@ -25,6 +26,11 @@ void configureOpenCvRuntime()
         cv::ocl::setUseOpenCL(false);
         cv::utils::logging::setLogLevel(cv::utils::logging::LOG_LEVEL_WARNING);
     });
+}
+
+cv::Ptr<cv::ORB> createPoseOrb()
+{
+    return cv::ORB::create(1600, 1.2f, 8, 31, 0, 2, cv::ORB::HARRIS_SCORE, 31, 12);
 }
 
 double degToRad(double deg)
@@ -174,6 +180,10 @@ std::vector<double> makeAngleSamples(double start, double extent, double step)
 }
 }
 
+ShapeMatcherEngine::ShapeMatcherEngine() = default;
+
+ShapeMatcherEngine::~ShapeMatcherEngine() = default;
+
 bool ShapeMatcherEngine::train(const cv::Mat &image,
                                const cv::Rect &roi,
                                const TrainParams &params,
@@ -188,8 +198,13 @@ bool ShapeMatcherEngine::train(const cv::Mat &image,
     m_referenceCenter = {};
     m_templateGray32.release();
     m_poseGray.release();
+    m_poseTrainPoints.clear();
+    m_poseTrainDesc.release();
     m_poseScale = 1.0;
     m_trainingImageHash = 0;
+    m_searchCache = SearchImageData();
+    m_voteTemplateLevel = -1;
+    m_voteTemplates.clear();
     m_trainParams = params;
 
     if (image.empty()) {
@@ -227,6 +242,16 @@ bool ShapeMatcherEngine::train(const cv::Mat &image,
         cv::resize(gray, m_poseGray, cv::Size(), m_poseScale, m_poseScale, cv::INTER_AREA);
     } else {
         m_poseGray = gray.clone();
+    }
+    if (!m_poseGray.empty()) {
+        cv::Mat trainEq;
+        cv::equalizeHist(m_poseGray, trainEq);
+        std::vector<cv::KeyPoint> trainKeypoints;
+        createPoseOrb()->detectAndCompute(trainEq, cv::noArray(), trainKeypoints, m_poseTrainDesc);
+        m_poseTrainPoints.reserve(trainKeypoints.size());
+        for (const cv::KeyPoint &keypoint : trainKeypoints) {
+            m_poseTrainPoints.push_back(keypoint.pt);
+        }
     }
     const std::vector<cv::Mat> fullPyramid = buildPyramid(gray, m_trainParams.pyramidLevels);
 
@@ -276,6 +301,196 @@ bool ShapeMatcherEngine::train(const cv::Mat &image,
     return true;
 }
 
+ShapeMatcherEngine::SearchImageData &ShapeMatcherEngine::prepareSearchData(const cv::Mat &image) const
+{
+    const int requestedLevels = static_cast<int>(m_levels.size());
+    const std::size_t sourceStep = image.empty() ? 0 : static_cast<std::size_t>(image.step[0]);
+    const bool canReuse = !m_searchCache.gray.empty()
+                          && m_searchCache.sourceData == image.data
+                          && m_searchCache.sourceStep == sourceStep
+                          && m_searchCache.sourceType == image.type()
+                          && m_searchCache.sourceSize == image.size()
+                          && m_searchCache.requestedLevels == requestedLevels
+                          && std::abs(m_searchCache.minContrast - m_trainParams.minContrast) < 1e-9;
+
+    if (canReuse) {
+        m_searchCache.reused = true;
+        return m_searchCache;
+    }
+
+    SearchImageData next;
+    next.sourceData = image.data;
+    next.sourceStep = sourceStep;
+    next.sourceType = image.type();
+    next.sourceSize = image.size();
+    next.requestedLevels = requestedLevels;
+    next.minContrast = m_trainParams.minContrast;
+    next.reused = false;
+    next.gray = makeGray8(image);
+    next.grayPyramid = buildPyramid(next.gray, requestedLevels);
+    next.imagePyramid.reserve(next.grayPyramid.size());
+    for (int level = 0; level < static_cast<int>(next.grayPyramid.size()); ++level) {
+        next.imagePyramid.push_back(makeImageLevel(next.grayPyramid[level], m_trainParams.minContrast, level));
+    }
+
+    constexpr double poseMaxSide = 768.0;
+    const double maxSide = static_cast<double>(std::max(1, std::max(next.gray.cols, next.gray.rows)));
+    next.poseScale = std::min(1.0, poseMaxSide / maxSide);
+    if (next.poseScale < 0.999) {
+        cv::resize(next.gray, next.poseGray, cv::Size(), next.poseScale, next.poseScale, cv::INTER_AREA);
+    } else {
+        next.poseGray = next.gray;
+    }
+
+    m_searchCache = std::move(next);
+    return m_searchCache;
+}
+
+void ShapeMatcherEngine::ensureTopVoteImages(SearchImageData *searchData, int topLevel) const
+{
+    if (!searchData || topLevel < 0 || topLevel >= static_cast<int>(searchData->imagePyramid.size())) {
+        return;
+    }
+    if (searchData->topVoteImagesReady && searchData->topVoteLevel == topLevel) {
+        return;
+    }
+
+    const ImageLevel &topImage = searchData->imagePyramid[topLevel];
+    searchData->topEdgeMask = cv::Mat::zeros(topImage.gray.size(), CV_32F);
+    searchData->topCos2Image = cv::Mat::zeros(topImage.gray.size(), CV_32F);
+    searchData->topSin2Image = cv::Mat::zeros(topImage.gray.size(), CV_32F);
+
+    const float coarseMinMag = static_cast<float>(std::max(4.0, topImage.minMag * 0.70));
+    for (int y = 0; y < topImage.gray.rows; ++y) {
+        const float *magRow = topImage.mag.ptr<float>(y);
+        const float *uxRow = topImage.unitX.ptr<float>(y);
+        const float *uyRow = topImage.unitY.ptr<float>(y);
+        float *edgeRow = searchData->topEdgeMask.ptr<float>(y);
+        float *cosRow = searchData->topCos2Image.ptr<float>(y);
+        float *sinRow = searchData->topSin2Image.ptr<float>(y);
+        for (int x = 0; x < topImage.gray.cols; ++x) {
+            if (magRow[x] < coarseMinMag) {
+                continue;
+            }
+            const float ux = uxRow[x];
+            const float uy = uyRow[x];
+            edgeRow[x] = 1.0f;
+            cosRow[x] = ux * ux - uy * uy;
+            sinRow[x] = 2.0f * ux * uy;
+        }
+    }
+
+    searchData->topVoteImagesReady = true;
+    searchData->topVoteLevel = topLevel;
+}
+
+void ShapeMatcherEngine::ensureSearchPoseFeatures(SearchImageData *searchData) const
+{
+    if (!searchData || searchData->poseReady || searchData->poseGray.empty()) {
+        return;
+    }
+
+    cv::Mat searchEq;
+    cv::equalizeHist(searchData->poseGray, searchEq);
+    std::vector<cv::KeyPoint> searchKeypoints;
+    createPoseOrb()->detectAndCompute(searchEq, cv::noArray(), searchKeypoints, searchData->poseDesc);
+    searchData->posePoints.clear();
+    searchData->posePoints.reserve(searchKeypoints.size());
+    for (const cv::KeyPoint &keypoint : searchKeypoints) {
+        searchData->posePoints.push_back(keypoint.pt);
+    }
+    searchData->poseReady = true;
+}
+
+std::vector<ShapeMatcherEngine::VoteTemplate> ShapeMatcherEngine::buildVoteTemplates(int topLevel) const
+{
+    std::vector<VoteTemplate> templates;
+    if (topLevel < 0 || topLevel >= static_cast<int>(m_levels.size())) {
+        return templates;
+    }
+
+    const LevelModel &topModel = m_levels[topLevel];
+    const std::vector<double> angleSamples = makeAngleSamples(m_trainParams.angleStartDeg,
+                                                              m_trainParams.angleExtentDeg,
+                                                              m_trainParams.angleStepDeg);
+    templates.reserve(angleSamples.size());
+
+    for (double angleDeg : angleSamples) {
+        VoteTemplate templ;
+        templ.angleDeg = normalizeAngleDeg(angleDeg);
+        const double rad = degToRad(angleDeg);
+        const double ca = std::cos(rad);
+        const double sa = std::sin(rad);
+        double minX = std::numeric_limits<double>::max();
+        double minY = std::numeric_limits<double>::max();
+        double maxX = -std::numeric_limits<double>::max();
+        double maxY = -std::numeric_limits<double>::max();
+
+        for (const ModelPoint &point : topModel.points) {
+            const double rx = ca * point.x + sa * point.y;
+            const double ry = -sa * point.x + ca * point.y;
+            minX = std::min(minX, rx);
+            minY = std::min(minY, ry);
+            maxX = std::max(maxX, rx);
+            maxY = std::max(maxY, ry);
+        }
+
+        const int support = 1;
+        const int pad = support + 2;
+        const int width = std::max(3, static_cast<int>(std::ceil(maxX - minX)) + 1 + pad * 2);
+        const int height = std::max(3, static_cast<int>(std::ceil(maxY - minY)) + 1 + pad * 2);
+        templ.weight = cv::Mat::zeros(height, width, CV_32F);
+        templ.cos2 = cv::Mat::zeros(height, width, CV_32F);
+        templ.sin2 = cv::Mat::zeros(height, width, CV_32F);
+        templ.centerInTemplate = cv::Point2d(-minX + pad, -minY + pad);
+
+        for (const ModelPoint &point : topModel.points) {
+            const double rx = ca * point.x + sa * point.y;
+            const double ry = -sa * point.x + ca * point.y;
+            const double nx = ca * point.nx + sa * point.ny;
+            const double ny = -sa * point.nx + ca * point.ny;
+            const float c2 = static_cast<float>(nx * nx - ny * ny);
+            const float s2 = static_cast<float>(2.0 * nx * ny);
+            const int cx = static_cast<int>(std::lround(templ.centerInTemplate.x + rx));
+            const int cy = static_cast<int>(std::lround(templ.centerInTemplate.y + ry));
+
+            for (int oy = -support; oy <= support; ++oy) {
+                const int yy = cy + oy;
+                if (yy < 0 || yy >= templ.weight.rows) {
+                    continue;
+                }
+                for (int ox = -support; ox <= support; ++ox) {
+                    const int xx = cx + ox;
+                    if (xx < 0 || xx >= templ.weight.cols) {
+                        continue;
+                    }
+                    const double falloff = (ox == 0 && oy == 0) ? 1.0 : ((std::abs(ox) + std::abs(oy) == 1) ? 0.45 : 0.22);
+                    const float weight = static_cast<float>(point.weight * falloff);
+                    templ.weight.at<float>(yy, xx) += weight;
+                    templ.cos2.at<float>(yy, xx) += weight * c2;
+                    templ.sin2.at<float>(yy, xx) += weight * s2;
+                    templ.totalWeight += weight;
+                }
+            }
+        }
+
+        if (templ.totalWeight > 1e-6) {
+            templates.push_back(std::move(templ));
+        }
+    }
+
+    return templates;
+}
+
+const std::vector<ShapeMatcherEngine::VoteTemplate> &ShapeMatcherEngine::voteTemplatesForTopLevel(int topLevel) const
+{
+    if (m_voteTemplateLevel != topLevel || m_voteTemplates.empty()) {
+        m_voteTemplates = buildVoteTemplates(topLevel);
+        m_voteTemplateLevel = topLevel;
+    }
+    return m_voteTemplates;
+}
+
 std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &image,
                                                                   const MatchParams &params,
                                                                   std::string *errorMessage) const
@@ -308,13 +523,37 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
     matchParams.maxOverlap = std::clamp(matchParams.maxOverlap, 0.0, 1.0);
     matchParams.minScore = std::clamp(matchParams.minScore, 0.0, 1.0);
 
-    const cv::Mat gray = makeGray8(image);
-    const std::vector<cv::Mat> grayPyramid = buildPyramid(gray, static_cast<int>(m_levels.size()));
-    std::vector<ImageLevel> imagePyramid;
-    imagePyramid.reserve(grayPyramid.size());
-    for (int level = 0; level < static_cast<int>(grayPyramid.size()); ++level) {
-        imagePyramid.push_back(makeImageLevel(grayPyramid[level], m_trainParams.minContrast, level));
+    SearchImageData &searchData = prepareSearchData(image);
+    const cv::Mat &gray = searchData.gray;
+    const std::vector<ImageLevel> &imagePyramid = searchData.imagePyramid;
+    const double prepareDoneMs = elapsedMs();
+    const bool searchCacheHit = searchData.reused;
+    if (static_cast<int>(imagePyramid.size()) < static_cast<int>(m_levels.size())) {
+        if (errorMessage) {
+            *errorMessage = "search image pyramid has fewer usable levels than the model";
+        }
+        return matches;
     }
+
+    double seedDoneMs = prepareDoneMs;
+    double coarseDoneMs = prepareDoneMs;
+    double refineDoneMs = prepareDoneMs;
+    int seedCount = 0;
+    int coarseCandidateCount = 0;
+    int refinedCandidateCount = 0;
+
+    const auto makeDiagnostics = [&]() {
+        std::ostringstream stream;
+        stream.setf(std::ios::fixed);
+        stream.precision(1);
+        stream << "pre=" << prepareDoneMs << "ms"
+               << (searchCacheHit ? "(cache)" : "(new)")
+               << ", seed=" << (seedDoneMs - prepareDoneMs) << "ms/" << seedCount
+               << ", coarse=" << (coarseDoneMs - seedDoneMs) << "ms/" << coarseCandidateCount
+               << ", refine=" << (refineDoneMs - coarseDoneMs) << "ms/" << refinedCandidateCount
+               << ", total=" << elapsedMs() << "ms";
+        return stream.str();
+    };
 
     if (m_trainingImageHash != 0
         && gray.size() == m_trainingImageSize
@@ -329,7 +568,13 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
             reference = refineSubpixel(imagePyramid, reference, std::max(0.05, m_trainParams.angleStepDeg * 0.25));
         }
         if (reference.score >= matchParams.minScore) {
-            matches.push_back(makeMatch(reference, elapsedMs()));
+            seedDoneMs = elapsedMs();
+            coarseDoneMs = seedDoneMs;
+            refineDoneMs = seedDoneMs;
+            seedCount = 1;
+            coarseCandidateCount = 1;
+            refinedCandidateCount = 1;
+            matches.push_back(makeMatch(reference, elapsedMs(), makeDiagnostics()));
             return matches;
         }
     }
@@ -344,9 +589,6 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
     std::vector<Candidate> candidates;
     candidates.reserve(static_cast<std::size_t>(topLimit) * 2);
 
-    const std::vector<double> angleSamples = makeAngleSamples(m_trainParams.angleStartDeg,
-                                                              m_trainParams.angleExtentDeg,
-                                                              m_trainParams.angleStepDeg);
     const int strongKeep = std::max(topLimit, 180);
     const double gridCellSize = std::max<double>(coarseStride * 2.0, std::min(topModel.size.width, topModel.size.height) * 0.42);
     const double angleBucketSize = std::max(1.0, m_trainParams.angleStepDeg);
@@ -355,113 +597,25 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
     strongCandidates.reserve(static_cast<std::size_t>(strongKeep));
     std::unordered_map<long long, Candidate> gridBest;
     gridBest.reserve(static_cast<std::size_t>(topLimit) * 4);
-    const std::vector<Candidate> globalSeeds = estimateGlobalPoseSeeds(gray, topLevel, topImage, topModel);
+    ensureSearchPoseFeatures(&searchData);
+    const std::vector<Candidate> globalSeeds = estimateGlobalPoseSeeds(searchData, topLevel, topImage, topModel);
+    seedDoneMs = elapsedMs();
+    seedCount = static_cast<int>(globalSeeds.size());
 
     if (!globalSeeds.empty()) {
         candidates.insert(candidates.end(), globalSeeds.begin(), globalSeeds.end());
     } else {
-        cv::Mat edgeMask = cv::Mat::zeros(topImage.gray.size(), CV_32F);
-        cv::Mat cos2Image = cv::Mat::zeros(topImage.gray.size(), CV_32F);
-        cv::Mat sin2Image = cv::Mat::zeros(topImage.gray.size(), CV_32F);
-        const float coarseMinMag = static_cast<float>(std::max(4.0, topImage.minMag * 0.70));
-        for (int y = 0; y < topImage.gray.rows; ++y) {
-            const float *magRow = topImage.mag.ptr<float>(y);
-            const float *uxRow = topImage.unitX.ptr<float>(y);
-            const float *uyRow = topImage.unitY.ptr<float>(y);
-            float *edgeRow = edgeMask.ptr<float>(y);
-            float *cosRow = cos2Image.ptr<float>(y);
-            float *sinRow = sin2Image.ptr<float>(y);
-            for (int x = 0; x < topImage.gray.cols; ++x) {
-                if (magRow[x] < coarseMinMag) {
-                    continue;
-                }
-                const float ux = uxRow[x];
-                const float uy = uyRow[x];
-                edgeRow[x] = 1.0f;
-                cosRow[x] = ux * ux - uy * uy;
-                sinRow[x] = 2.0f * ux * uy;
-            }
-        }
-
-        struct VoteTemplate {
-            cv::Mat weight;
-            cv::Mat cos2;
-            cv::Mat sin2;
-            cv::Point2d centerInTemplate;
-            double totalWeight = 0.0;
-        };
-
-        const auto makeVoteTemplate = [&topModel](double angleDeg) {
-            VoteTemplate templ;
-            const double rad = degToRad(angleDeg);
-            const double ca = std::cos(rad);
-            const double sa = std::sin(rad);
-            double minX = std::numeric_limits<double>::max();
-            double minY = std::numeric_limits<double>::max();
-            double maxX = -std::numeric_limits<double>::max();
-            double maxY = -std::numeric_limits<double>::max();
-
-            for (const ModelPoint &point : topModel.points) {
-                const double rx = ca * point.x + sa * point.y;
-                const double ry = -sa * point.x + ca * point.y;
-                minX = std::min(minX, rx);
-                minY = std::min(minY, ry);
-                maxX = std::max(maxX, rx);
-                maxY = std::max(maxY, ry);
-            }
-
-            const int support = 1;
-            const int pad = support + 2;
-            const int width = std::max(3, static_cast<int>(std::ceil(maxX - minX)) + 1 + pad * 2);
-            const int height = std::max(3, static_cast<int>(std::ceil(maxY - minY)) + 1 + pad * 2);
-            templ.weight = cv::Mat::zeros(height, width, CV_32F);
-            templ.cos2 = cv::Mat::zeros(height, width, CV_32F);
-            templ.sin2 = cv::Mat::zeros(height, width, CV_32F);
-            templ.centerInTemplate = cv::Point2d(-minX + pad, -minY + pad);
-
-            for (const ModelPoint &point : topModel.points) {
-                const double rx = ca * point.x + sa * point.y;
-                const double ry = -sa * point.x + ca * point.y;
-                const double nx = ca * point.nx + sa * point.ny;
-                const double ny = -sa * point.nx + ca * point.ny;
-                const float c2 = static_cast<float>(nx * nx - ny * ny);
-                const float s2 = static_cast<float>(2.0 * nx * ny);
-                const int cx = static_cast<int>(std::lround(templ.centerInTemplate.x + rx));
-                const int cy = static_cast<int>(std::lround(templ.centerInTemplate.y + ry));
-
-                for (int oy = -support; oy <= support; ++oy) {
-                    const int yy = cy + oy;
-                    if (yy < 0 || yy >= templ.weight.rows) {
-                        continue;
-                    }
-                    for (int ox = -support; ox <= support; ++ox) {
-                        const int xx = cx + ox;
-                        if (xx < 0 || xx >= templ.weight.cols) {
-                            continue;
-                        }
-                        const double falloff = (ox == 0 && oy == 0) ? 1.0 : ((std::abs(ox) + std::abs(oy) == 1) ? 0.45 : 0.22);
-                        const float weight = static_cast<float>(point.weight * falloff);
-                        templ.weight.at<float>(yy, xx) += weight;
-                        templ.cos2.at<float>(yy, xx) += weight * c2;
-                        templ.sin2.at<float>(yy, xx) += weight * s2;
-                        templ.totalWeight += weight;
-                    }
-                }
-            }
-
-            return templ;
-        };
-
-        bool coarseTimedOut = false;
+        ensureTopVoteImages(&searchData, topLevel);
+        const cv::Mat &edgeMask = searchData.topEdgeMask;
+        const cv::Mat &cos2Image = searchData.topCos2Image;
+        const cv::Mat &sin2Image = searchData.topSin2Image;
+        const std::vector<VoteTemplate> &voteTemplates = voteTemplatesForTopLevel(topLevel);
         const double voteMinScore = std::max(0.035, topMinScore * 0.65);
-        for (int angleIndex = 0; angleIndex < static_cast<int>(angleSamples.size()); ++angleIndex) {
-            const double angle = angleSamples[angleIndex];
+        for (const VoteTemplate &templ : voteTemplates) {
             if (elapsedMs() > coarseBudgetMs && !gridBest.empty()) {
-                coarseTimedOut = true;
                 break;
             }
 
-            const VoteTemplate templ = makeVoteTemplate(angle);
             if (templ.totalWeight <= 1e-6
                 || templ.weight.cols >= edgeMask.cols
                 || templ.weight.rows >= edgeMask.rows) {
@@ -487,7 +641,7 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
 
                     Candidate candidate;
                     candidate.center = cv::Point2d(x + templ.centerInTemplate.x, y + templ.centerInTemplate.y);
-                    candidate.angleDeg = normalizeAngleDeg(angle);
+                    candidate.angleDeg = templ.angleDeg;
                     const ScoreResult checked = evaluateCandidate(topImage,
                                                                   topModel,
                                                                   candidate.center,
@@ -513,6 +667,8 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
         trimToTop(strongCandidates, static_cast<std::size_t>(strongKeep));
         candidates.insert(candidates.end(), strongCandidates.begin(), strongCandidates.end());
     }
+    coarseDoneMs = elapsedMs();
+    coarseCandidateCount = static_cast<int>(candidates.size());
     if (candidates.empty()) {
         if (errorMessage) {
             *errorMessage = "no candidate found; lower min score, widen angle range, or check model edges";
@@ -520,7 +676,8 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
         return matches;
     }
 
-    const int topKeep = std::min(topLimit, std::max(matchParams.maxMatches * 32, 48));
+    const int topKeepFloor = matchParams.maxMatches <= 1 ? 36 : 48;
+    const int topKeep = std::min(topLimit, std::max(matchParams.maxMatches * 32, topKeepFloor));
     candidates = keepDiverseAndStrong(candidates, topKeep, 0.82, topLevel);
 
     double localAngleStep = std::max(0.20, m_trainParams.angleStepDeg * 0.5);
@@ -602,6 +759,8 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
         candidateLevel = level;
         localAngleStep = std::max(0.10, localAngleStep * 0.5);
     }
+    refineDoneMs = elapsedMs();
+    refinedCandidateCount = static_cast<int>(candidates.size());
 
     if (candidates.empty()) {
         if (errorMessage) {
@@ -621,11 +780,15 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
         return matches;
     }
 
+    const int finalEvaluateCount = std::max(matchParams.maxMatches * 10, 12);
+    std::vector<Candidate> finalPool = candidates;
+    trimToTop(finalPool, static_cast<std::size_t>(finalEvaluateCount));
+
     std::vector<Candidate> finalCandidates;
-    finalCandidates.reserve(candidates.size());
+    finalCandidates.reserve(finalPool.size());
     Candidate bestRejected;
     bool hasRejected = false;
-    for (Candidate candidate : candidates) {
+    for (Candidate candidate : finalPool) {
         if (matchParams.subpixel) {
             candidate = refineSubpixel(imagePyramid, candidate, std::max(0.05, localAngleStep));
         }
@@ -652,7 +815,7 @@ std::vector<ShapeMatcherEngine::Match> ShapeMatcherEngine::match(const cv::Mat &
 
     finalCandidates = nonMaxSuppress(finalCandidates, matchParams.maxMatches, matchParams.maxOverlap, 0);
     for (const Candidate &candidate : finalCandidates) {
-        matches.push_back(makeMatch(candidate, elapsedMs()));
+        matches.push_back(makeMatch(candidate, elapsedMs(), makeDiagnostics()));
     }
 
     return matches;
@@ -675,6 +838,60 @@ int ShapeMatcherEngine::modelPointCount(int level) const
     }
     level = std::clamp(level, 0, static_cast<int>(m_levels.size()) - 1);
     return static_cast<int>(m_levels[level].points.size());
+}
+
+std::vector<cv::Point2d> ShapeMatcherEngine::modelFeaturePoints(int level) const
+{
+    std::vector<cv::Point2d> points;
+    if (m_levels.empty()) {
+        return points;
+    }
+
+    level = std::clamp(level, 0, static_cast<int>(m_levels.size()) - 1);
+    const LevelModel &model = m_levels[level];
+    const double scale = static_cast<double>(1 << level);
+    points.reserve(model.points.size());
+    for (const ModelPoint &point : model.points) {
+        points.emplace_back(m_referenceCenter.x + point.x * scale,
+                            m_referenceCenter.y + point.y * scale);
+    }
+    return points;
+}
+
+std::vector<std::vector<cv::Point2d>> ShapeMatcherEngine::modelFeaturePyramidPoints() const
+{
+    std::vector<std::vector<cv::Point2d>> levels;
+    levels.reserve(m_levels.size());
+    for (int level = 0; level < static_cast<int>(m_levels.size()); ++level) {
+        levels.push_back(modelFeaturePoints(level));
+    }
+    return levels;
+}
+
+std::vector<cv::Point2d> ShapeMatcherEngine::transformedFeaturePoints(const cv::Point2d &center,
+                                                                       double angleDeg,
+                                                                       int level) const
+{
+    std::vector<cv::Point2d> points;
+    if (m_levels.empty()) {
+        return points;
+    }
+
+    level = std::clamp(level, 0, static_cast<int>(m_levels.size()) - 1);
+    const LevelModel &model = m_levels[level];
+    const double scale = static_cast<double>(1 << level);
+    const double rad = degToRad(angleDeg);
+    const double ca = std::cos(rad);
+    const double sa = std::sin(rad);
+
+    points.reserve(model.points.size());
+    for (const ModelPoint &point : model.points) {
+        const double localX = point.x * scale;
+        const double localY = point.y * scale;
+        points.emplace_back(center.x + ca * localX + sa * localY,
+                            center.y - sa * localX + ca * localY);
+    }
+    return points;
 }
 
 cv::Size ShapeMatcherEngine::modelSize() const
@@ -858,12 +1075,27 @@ ShapeMatcherEngine::LevelModel ShapeMatcherEngine::buildLevelModel(const cv::Mat
             continue;
         }
 
+        const float centerMag = grad.mag.at<float>(raw.y, raw.x);
+        const float gradX = grad.unitX.at<float>(raw.y, raw.x);
+        const float gradY = grad.unitY.at<float>(raw.y, raw.x);
+        const double leftMag = bilinearAt(grad.mag, raw.x - gradX, raw.y - gradY);
+        const double rightMag = bilinearAt(grad.mag, raw.x + gradX, raw.y + gradY);
+        const double offset = parabolaOffset(leftMag, centerMag, rightMag);
+        const double subX = std::clamp(raw.x + offset * gradX, 0.0, static_cast<double>(grayLevel.cols - 1));
+        const double subY = std::clamp(raw.y + offset * gradY, 0.0, static_cast<double>(grayLevel.rows - 1));
+        const float unitX = bilinearAt(grad.unitX, subX, subY);
+        const float unitY = bilinearAt(grad.unitY, subX, subY);
+        const float normalLength = std::sqrt(unitX * unitX + unitY * unitY);
+        if (normalLength <= 1e-4f) {
+            continue;
+        }
+
         const float weight = static_cast<float>(std::clamp(raw.mag / (adaptiveContrast + 1.0), 0.45, 2.25));
         ModelPoint point;
-        point.x = raw.x - model.center.x;
-        point.y = raw.y - model.center.y;
-        point.nx = grad.unitX.at<float>(raw.y, raw.x);
-        point.ny = grad.unitY.at<float>(raw.y, raw.x);
+        point.x = static_cast<float>(subX - model.center.x);
+        point.y = static_cast<float>(subY - model.center.y);
+        point.nx = unitX / normalLength;
+        point.ny = unitY / normalLength;
         point.weight = weight;
         model.totalWeight += weight;
         model.points.push_back(point);
@@ -1175,44 +1407,24 @@ double ShapeMatcherEngine::grayConsistencyScore(const cv::Mat &gray, const Candi
     return std::clamp((ncc + 1.0) * 0.5, 0.0, 1.0);
 }
 
-std::vector<ShapeMatcherEngine::Candidate> ShapeMatcherEngine::estimateGlobalPoseSeeds(const cv::Mat &gray,
+std::vector<ShapeMatcherEngine::Candidate> ShapeMatcherEngine::estimateGlobalPoseSeeds(const SearchImageData &searchData,
                                                                                         int topLevel,
                                                                                         const ImageLevel &topImage,
                                                                                         const LevelModel &topModel) const
 {
     std::vector<Candidate> seeds;
-    if (m_poseGray.empty() || gray.empty() || topLevel < 0) {
-        return seeds;
-    }
-
-    constexpr double poseMaxSide = 768.0;
-    const double searchScale = std::min(1.0, poseMaxSide / static_cast<double>(std::max(1, std::max(gray.cols, gray.rows))));
-    cv::Mat searchSmall;
-    if (searchScale < 0.999) {
-        cv::resize(gray, searchSmall, cv::Size(), searchScale, searchScale, cv::INTER_AREA);
-    } else {
-        searchSmall = gray;
-    }
-
-    cv::Mat trainEq;
-    cv::Mat searchEq;
-    cv::equalizeHist(m_poseGray, trainEq);
-    cv::equalizeHist(searchSmall, searchEq);
-
-    const cv::Ptr<cv::ORB> orb = cv::ORB::create(1600, 1.2f, 8, 31, 0, 2, cv::ORB::HARRIS_SCORE, 31, 12);
-    std::vector<cv::KeyPoint> trainKeypoints;
-    std::vector<cv::KeyPoint> searchKeypoints;
-    cv::Mat trainDesc;
-    cv::Mat searchDesc;
-    orb->detectAndCompute(trainEq, cv::noArray(), trainKeypoints, trainDesc);
-    orb->detectAndCompute(searchEq, cv::noArray(), searchKeypoints, searchDesc);
-    if (trainDesc.empty() || searchDesc.empty() || trainKeypoints.size() < 16 || searchKeypoints.size() < 16) {
+    if (m_poseGray.empty()
+        || m_poseTrainDesc.empty()
+        || searchData.poseDesc.empty()
+        || m_poseTrainPoints.size() < 16
+        || searchData.posePoints.size() < 16
+        || topLevel < 0) {
         return seeds;
     }
 
     std::vector<std::vector<cv::DMatch>> knnMatches;
     cv::BFMatcher matcher(cv::NORM_HAMMING);
-    matcher.knnMatch(trainDesc, searchDesc, knnMatches, 2);
+    matcher.knnMatch(m_poseTrainDesc, searchData.poseDesc, knnMatches, 2);
 
     std::vector<cv::Point2f> trainPoints;
     std::vector<cv::Point2f> searchPoints;
@@ -1227,8 +1439,12 @@ std::vector<ShapeMatcherEngine::Candidate> ShapeMatcherEngine::estimateGlobalPos
         if (best.distance >= 0.76f * second.distance) {
             continue;
         }
-        trainPoints.push_back(trainKeypoints[best.queryIdx].pt);
-        searchPoints.push_back(searchKeypoints[best.trainIdx].pt);
+        if (best.queryIdx < 0 || best.queryIdx >= static_cast<int>(m_poseTrainPoints.size())
+            || best.trainIdx < 0 || best.trainIdx >= static_cast<int>(searchData.posePoints.size())) {
+            continue;
+        }
+        trainPoints.push_back(m_poseTrainPoints[best.queryIdx]);
+        searchPoints.push_back(searchData.posePoints[best.trainIdx]);
     }
 
     if (trainPoints.size() < 12) {
@@ -1267,8 +1483,8 @@ std::vector<ShapeMatcherEngine::Candidate> ShapeMatcherEngine::estimateGlobalPos
     const cv::Point2d trainCenterSmall(m_referenceCenter.x * m_poseScale, m_referenceCenter.y * m_poseScale);
     const cv::Point2d searchCenterSmall(a00 * trainCenterSmall.x + a01 * trainCenterSmall.y + tx,
                                         a10 * trainCenterSmall.x + a11 * trainCenterSmall.y + ty);
-    const cv::Point2d fullCenter(searchCenterSmall.x / std::max(1e-9, searchScale),
-                                 searchCenterSmall.y / std::max(1e-9, searchScale));
+    const cv::Point2d fullCenter(searchCenterSmall.x / std::max(1e-9, searchData.poseScale),
+                                 searchCenterSmall.y / std::max(1e-9, searchData.poseScale));
     if (!std::isfinite(fullCenter.x) || !std::isfinite(fullCenter.y)) {
         return seeds;
     }
@@ -1311,7 +1527,9 @@ std::vector<ShapeMatcherEngine::Candidate> ShapeMatcherEngine::estimateGlobalPos
     return seeds;
 }
 
-ShapeMatcherEngine::Match ShapeMatcherEngine::makeMatch(const Candidate &candidate, double elapsedMs) const
+ShapeMatcherEngine::Match ShapeMatcherEngine::makeMatch(const Candidate &candidate,
+                                                         double elapsedMs,
+                                                         const std::string &diagnostics) const
 {
     Match match;
     match.center = candidate.center;
@@ -1319,6 +1537,7 @@ ShapeMatcherEngine::Match ShapeMatcherEngine::makeMatch(const Candidate &candida
     match.score = candidate.score;
     match.matchedPoints = candidate.matchedPoints;
     match.elapsedMs = elapsedMs;
+    match.diagnostics = diagnostics;
     match.corners = makeCorners(candidate.center, candidate.angleDeg);
     return match;
 }
