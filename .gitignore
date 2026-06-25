@@ -1,0 +1,32 @@
+build/
+.qtcreator/
+CMakeLists.txt.user
+
+# CMake / Qt generated files
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+*.cmake.user
+*.qmltypes
+qmldir
+
+# Visual Studio / MSVC build artifacts
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+*.manifest
+*.res
+
+# Qt Creator / QML tooling
+*.qtc_user
+.qmlls.ini
+
+# Local test output / logs
+Testing/
+*.log
+
